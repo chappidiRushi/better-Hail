@@ -89,6 +89,12 @@ class SettingsFragment : MainFragment(), MenuProvider {
                 type = ListPreferenceType.ALERT_DIALOG
             )
             switchPreference(
+                key = HailData.DISABLE_BACKGROUND_ACTIVITY_ON_SUSPEND,
+                defaultValue = true,
+                titleId = R.string.disable_background_activity_on_suspend,
+                icon = Icons.Outlined.BatteryAlert
+            )
+            switchPreference(
                 key = HailData.BIOMETRIC_LOGIN,
                 defaultValue = false,
                 onValueChange = { _, value ->
@@ -234,6 +240,60 @@ class SettingsFragment : MainFragment(), MenuProvider {
                 titleId = R.string.skip_notifying_app,
                 enabled = autoFreezeAfterLock.value,
                 icon = Icons.Outlined.NotificationsActive
+            )
+            switchPreference(
+                key = HailData.APPLY_ON_CLOSE_RECENT,
+                defaultValue = false,
+                onValueChange = { state, value ->
+                    if (value) {
+                        when {
+                            !Shizuku.pingBinder() -> {
+                                HUI.showToast(R.string.shizuku_missing)
+                                false
+                            }
+
+                            Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> {
+                                if (Shizuku.shouldShowRequestPermissionRationale()) {
+                                    HUI.showToast(R.string.permission_denied)
+                                } else {
+                                    lifecycleScope.launch {
+                                        val result = callbackFlow {
+                                            val requestCode = 101
+                                            val listener =
+                                                Shizuku.OnRequestPermissionResultListener { req, grantResult ->
+                                                    if (req != requestCode) return@OnRequestPermissionResultListener
+                                                    trySendBlocking(grantResult == PackageManager.PERMISSION_GRANTED)
+                                                }
+                                            Shizuku.addRequestPermissionResultListener(listener)
+                                            Shizuku.requestPermission(requestCode)
+                                            awaitClose {
+                                                Shizuku.removeRequestPermissionResultListener(listener)
+                                            }
+                                        }.first()
+                                        if (result) {
+                                            state.value = true
+                                            HRecentTasks.register()
+                                            app.setAutoFreezeService()
+                                        }
+                                    }
+                                }
+                                false
+                            }
+
+                            else -> {
+                                HRecentTasks.register()
+                                app.setAutoFreezeService(applyOnCloseRecent = true)
+                                true
+                            }
+                        }
+                    } else {
+                        HRecentTasks.unregister()
+                        app.setAutoFreezeService(applyOnCloseRecent = false)
+                        true
+                    }
+                },
+                titleId = R.string.apply_working_mode_on_close_recent,
+                icon = Icons.Outlined.LayersClear
             )
             horizontalDivider()
             preferenceCategory(key = "shortcuts", title = { Text(text = stringResource(R.string.title_shortcuts)) })

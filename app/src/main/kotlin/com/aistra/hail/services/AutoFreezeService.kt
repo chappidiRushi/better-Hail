@@ -13,9 +13,13 @@ import com.aistra.hail.app.HailApi
 import com.aistra.hail.app.HailData
 import com.aistra.hail.receiver.ScreenOffReceiver
 
+import android.content.pm.ServiceInfo
+import android.os.Build
+
 class AutoFreezeService : NotificationListenerService() {
     private val channelID = javaClass.simpleName
     private val lockReceiver by lazy { ScreenOffReceiver() }
+    private var lockReceiverRegistered = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
@@ -40,6 +44,19 @@ class AutoFreezeService : NotificationListenerService() {
             )
         }
         startForeground(100, notification.build())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(
+                this,
+                100,
+                notification.build(),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                else 0
+            )
+        } else {
+            startForeground(100, notification.build())
+        }
+        updateListeners()
         return START_STICKY
     }
 
@@ -54,20 +71,49 @@ class AutoFreezeService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        registerScreenReceiver()
+        updateListeners()
     }
 
-    private fun registerScreenReceiver() {
-        registerReceiver(lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+    fun updateListeners() {
+        if (HailData.autoFreezeAfterLock) {
+            if (!lockReceiverRegistered) {
+                registerReceiver(lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+                lockReceiverRegistered = true
+            }
+        } else if (lockReceiverRegistered) {
+            runCatching { unregisterReceiver(lockReceiver) }
+            lockReceiverRegistered = false
+        }
+
+        if (HailData.applyOnCloseRecent) {
+            com.aistra.hail.utils.HRecentTasks.register()
+        } else {
+            com.aistra.hail.utils.HRecentTasks.unregister()
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (HailData.applyOnCloseRecent) {
+            com.aistra.hail.utils.HRecentTasks.register()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(lockReceiver)
+        if (lockReceiverRegistered) {
+            runCatching { unregisterReceiver(lockReceiver) }
+            lockReceiverRegistered = false
+        }
+        com.aistra.hail.utils.HRecentTasks.unregister()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        if (instance === this) {
+            instance = null
+        }
     }
 
     companion object {
-        lateinit var instance: AutoFreezeService private set
+        var instance: AutoFreezeService? = null
+            private set
     }
 }

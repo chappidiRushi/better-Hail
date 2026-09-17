@@ -15,26 +15,47 @@ import com.aistra.hail.services.AutoFreezeService
 import com.aistra.hail.utils.HDhizuku
 import com.aistra.hail.utils.HTarget
 
+import com.aistra.hail.utils.HRecentTasks
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+
 class HailApp : Application() {
     override fun onCreate() {
         super.onCreate()
         app = this
+        if (HTarget.P) {
+            runCatching {
+                HiddenApiBypass.addHiddenApiExemptions("L")
+            }
+        }
         // DirtyDataUpdater.update(app)
         if (!HTarget.S) setAppTheme(HailData.appTheme)
         if (HailData.workingMode.startsWith(HailData.DHIZUKU)) HDhizuku.init()
+        if (HailData.applyOnCloseRecent) {
+            setAutoFreezeService()
+            HRecentTasks.register()
+        }
     }
 
-    fun setAutoFreezeService(autoFreezeAfterLock: Boolean = HailData.autoFreezeAfterLock, context: Context = app) {
-        val start = autoFreezeAfterLock && HailData.checkedList.any {
+    fun setAutoFreezeService(
+        autoFreezeAfterLock: Boolean = HailData.autoFreezeAfterLock,
+        applyOnCloseRecent: Boolean = HailData.applyOnCloseRecent,
+        context: Context = app
+    ) {
+        val hasUnfrozenApps = HailData.checkedList.any {
             it.packageName != packageName && it.applicationInfo != null && !AppManager.isAppFrozen(it.packageName) && !it.whitelisted
         }
+        val start = (autoFreezeAfterLock && hasUnfrozenApps) || applyOnCloseRecent
         val intent = Intent(app, AutoFreezeService::class.java)
         if (start) {
             setAutoFreezeServiceEnabled(true)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+            AutoFreezeService.instance?.updateListeners()
         } else {
-            stopService(intent)
             setAutoFreezeServiceEnabled(false)
+            runCatching { stopService(intent) }
+        }
+        if (applyOnCloseRecent) {
+            HRecentTasks.register()
         }
     }
 

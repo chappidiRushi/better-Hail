@@ -120,6 +120,8 @@ object HailData {
     const val SKIP_WHILE_CHARGING = "skip_while_charging"
     const val SKIP_FOREGROUND_APP = "skip_foreground_app"
     const val SKIP_NOTIFYING_APP = "skip_notifying_app"
+    const val APPLY_ON_CLOSE_RECENT = "apply_on_close_recent"
+    const val DISABLE_BACKGROUND_ACTIVITY_ON_SUSPEND = "disable_background_activity_on_suspend"
     const val DYNAMIC_SHORTCUT_ACTION = "dynamic_shortcut_action"
     val DYNAMIC_SHORTCUT_ACTIONS = listOf(
         ACTION_NONE,
@@ -154,6 +156,12 @@ object HailData {
     val skipWhileCharging get() = sp.getBoolean(SKIP_WHILE_CHARGING, false)
     val skipForegroundApp get() = sp.getBoolean(SKIP_FOREGROUND_APP, false)
     val skipNotifyingApp get() = sp.getBoolean(SKIP_NOTIFYING_APP, false)
+    var applyOnCloseRecent
+        get() = sp.getBoolean(APPLY_ON_CLOSE_RECENT, false)
+        set(value) = sp.edit { putBoolean(APPLY_ON_CLOSE_RECENT, value) }
+    var disableBackgroundActivityOnSuspend
+        get() = sp.getBoolean(DISABLE_BACKGROUND_ACTIVITY_ON_SUSPEND, true)
+        set(value) = sp.edit { putBoolean(DISABLE_BACKGROUND_ACTIVITY_ON_SUSPEND, value) }
     val dynamicShortcutAction get() = sp.getString(DYNAMIC_SHORTCUT_ACTION, ACTION_NONE)!!
 
     private val dir = "${app.filesDir.path}/v1"

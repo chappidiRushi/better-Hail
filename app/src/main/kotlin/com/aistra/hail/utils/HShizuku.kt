@@ -12,6 +12,7 @@ import android.view.InputEvent
 import android.view.KeyEvent
 import androidx.annotation.RequiresApi
 import com.aistra.hail.BuildConfig
+import com.aistra.hail.app.HailData
 import moe.shizuku.server.IShizukuService
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import rikka.shizuku.Shizuku
@@ -105,7 +106,9 @@ object HShizuku {
 
     fun setAppSuspended(packageName: String, suspended: Boolean): Boolean {
         HPackages.getApplicationInfoOrNull(packageName) ?: return false
-        if (HTarget.P) setAppRestricted(packageName, suspended)
+        if (HTarget.P && (HailData.disableBackgroundActivityOnSuspend || !suspended)) {
+            setAppRestricted(packageName, suspended)
+        }
         if (suspended) forceStopApp(packageName)
         return runCatching {
             val pm = asInterface("android.content.pm.IPackageManager", "package")
