@@ -14,7 +14,9 @@ import com.aistra.hail.app.AppManager
 import com.aistra.hail.app.HailData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import rikka.shizuku.Shizuku
@@ -24,9 +26,12 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
 
 object HRecentTasks {
+    private const val CLOSE_DELAY_MS = 5000L
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val taskMap = ConcurrentHashMap<Int, String>()
     private val lastFrozenTime = ConcurrentHashMap<String, Long>()
+    private val pendingCloseJobs = ConcurrentHashMap<String, Job>()
 
     @Volatile
     private var isRegistered = false
@@ -130,8 +135,10 @@ object HRecentTasks {
                             ComponentName.CREATOR.createFromParcel(data)
                         } else null
                         if (component != null && !component.packageName.isNullOrEmpty()) {
-                            taskMap[taskId] = component.packageName
-                            HLog.i("HRecentTasks", "onTaskCreated: taskId=$taskId, pkg=${component.packageName}")
+                            val pkg = component.packageName
+                            taskMap[taskId] = pkg
+                            cancelPendingClose(pkg)
+                            HLog.i("HRecentTasks", "onTaskCreated: taskId=$taskId, pkg=$pkg")
                         }
                     }.onFailure { HLog.e(it) }
                     return true
@@ -148,6 +155,7 @@ object HRecentTasks {
                                 val pkg = extractPackage(taskInfo)
                                 if (pkg != null) {
                                     taskMap[taskInfo.taskId] = pkg
+                                    cancelPendingClose(pkg)
                                     HLog.i("HRecentTasks", "onTaskMovedToFront: taskId=${taskInfo.taskId}, pkg=$pkg")
                                 }
                             }
@@ -186,20 +194,174 @@ object HRecentTasks {
         return baseIntent?.component?.packageName ?: baseIntent?.`package`
     }
 
+    private fun cancelPendingClose(pkg: String) {
+        pendingCloseJobs.remove(pkg)?.let {
+            HLog.i("HRecentTasks", "Cancelled pending close for $pkg because task was created/moved to front")
+            it.cancel()
+        }
+    }
+
+    private fun taskContainsPackage(taskInfo: ActivityManager.RunningTaskInfo, pkg: String): Boolean {
+        if (taskInfo.topActivity?.packageName == pkg) return true
+        if (taskInfo.baseActivity?.packageName == pkg) return true
+        val realActivity = runCatching {
+            val field = taskInfo.javaClass.getField("realActivity")
+            (field.get(taskInfo) as? ComponentName)?.packageName
+        }.getOrNull()
+        if (realActivity == pkg) return true
+        val baseIntent = runCatching {
+            val field = taskInfo.javaClass.getField("baseIntent")
+            val intent = field.get(taskInfo) as? Intent
+            intent?.component?.packageName ?: intent?.`package`
+        }.getOrNull()
+        if (baseIntent == pkg) return true
+        return false
+    }
+
+    private fun isTaskVisible(taskInfo: ActivityManager.RunningTaskInfo): Boolean {
+        return runCatching {
+            val field = taskInfo.javaClass.getField("isVisible")
+            field.getBoolean(taskInfo)
+        }.getOrElse { false }
+    }
+
+    private fun isTaskFocused(taskInfo: ActivityManager.RunningTaskInfo): Boolean {
+        return runCatching {
+            val field = taskInfo.javaClass.getField("isFocused")
+            field.getBoolean(taskInfo)
+        }.getOrElse { false }
+    }
+
+    private fun isTaskRunning(taskInfo: ActivityManager.RunningTaskInfo): Boolean {
+        val runningField = runCatching {
+            val field = taskInfo.javaClass.getField("isRunning")
+            field.getBoolean(taskInfo)
+        }.getOrNull()
+        if (runningField != null) return runningField
+        return taskInfo.numActivities > 0
+    }
+
+    private fun getRunningTasks(): List<ActivityManager.RunningTaskInfo> {
+        val atm = atmService ?: runCatching {
+            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                if (HTarget.Q) asInterface("android.app.IActivityTaskManager", "activity_task")
+                else asInterface("android.app.IActivityManager", Context.ACTIVITY_SERVICE)
+            } else null
+        }.getOrNull()?.also { atmService = it } ?: return emptyList()
+
+        return runCatching {
+            val method = atm.javaClass.methods.find { it.name == "getTasks" } ?: return emptyList()
+            val args: Array<Any?>? = when (method.parameterTypes.size) {
+                1 -> arrayOf(100)
+                2 -> arrayOf(100, false)
+                3 -> arrayOf(100, false, false)
+                4 -> arrayOf(100, false, false, -1)
+                else -> null
+            }
+            if (args != null) {
+                @Suppress("UNCHECKED_CAST")
+                (method.invoke(atm, *args) as? List<ActivityManager.RunningTaskInfo>) ?: emptyList()
+            } else {
+                emptyList()
+            }
+        }.getOrElse {
+            HLog.e(it)
+            emptyList()
+        }
+    }
+
+    private fun isProcessInForeground(pkg: String): Boolean {
+        val shizukuResult = runCatching {
+            val am = asInterface("android.app.IActivityManager", Context.ACTIVITY_SERVICE)
+            val method = am.javaClass.methods.find { it.name == "getRunningAppProcesses" } ?: return@runCatching false
+            val processes = method.invoke(am) as? List<*> ?: return@runCatching false
+            processes.any { proc ->
+                if (proc is ActivityManager.RunningAppProcessInfo) {
+                    val isFg = proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND ||
+                            proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+                    isFg && proc.pkgList?.contains(pkg) == true
+                } else false
+            }
+        }.getOrNull()
+
+        if (shizukuResult != null) return shizukuResult
+
+        return runCatching {
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val processes = am?.runningAppProcesses ?: return false
+            processes.any { proc ->
+                val isFg = proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND ||
+                        proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+                isFg && proc.pkgList?.contains(pkg) == true
+            }
+        }.getOrElse { false }
+    }
+
+    private fun isAppOpened(pkg: String): Boolean {
+        // 1. Check UsageStats foreground if permission is granted
+        runCatching {
+            if (HSystem.checkOpUsageStats(app) && HSystem.isForegroundApp(app, pkg)) {
+                HLog.i("HRecentTasks", "isAppOpened: $pkg is in foreground via UsageStats")
+                return true
+            }
+        }
+
+        // 2. Check running tasks from ActivityTaskManager
+        val runningTasks = getRunningTasks()
+        if (runningTasks.isNotEmpty()) {
+            val liveTaskIds = runningTasks.map { it.taskId }.toSet()
+            taskMap.keys.retainAll(liveTaskIds)
+            runningTasks.forEach { task ->
+                val p = extractPackage(task)
+                if (p != null) {
+                    taskMap[task.taskId] = p
+                }
+            }
+
+            val topTask = runningTasks.firstOrNull()
+            if (topTask != null && taskContainsPackage(topTask, pkg)) {
+                HLog.i("HRecentTasks", "isAppOpened: $pkg is in top task (taskId=${topTask.taskId})")
+                return true
+            }
+
+            val matchingTask = runningTasks.find { taskContainsPackage(it, pkg) }
+            if (matchingTask != null) {
+                val isVisible = isTaskVisible(matchingTask)
+                val isFocused = isTaskFocused(matchingTask)
+                val isRunning = isTaskRunning(matchingTask)
+                val numActivities = matchingTask.numActivities
+                HLog.i(
+                    "HRecentTasks",
+                    "isAppOpened: found task ${matchingTask.taskId} for $pkg: visible=$isVisible, focused=$isFocused, running=$isRunning, numActivities=$numActivities"
+                )
+                if (isVisible || isFocused || isRunning || numActivities > 0) {
+                    return true
+                }
+            }
+        } else {
+            // Fallback: check if taskMap still has this package
+            if (taskMap.containsValue(pkg)) {
+                HLog.i("HRecentTasks", "isAppOpened: $pkg found in taskMap fallback")
+                return true
+            }
+        }
+
+        // 3. Check running process foreground status
+        if (isProcessInForeground(pkg)) {
+            HLog.i("HRecentTasks", "isAppOpened: $pkg process is in foreground")
+            return true
+        }
+
+        HLog.i("HRecentTasks", "isAppOpened: $pkg is NOT opened")
+        return false
+    }
+
     private fun handleTaskClosed(pkg: String) {
         if (!HailData.applyOnCloseRecent) {
             HLog.i("HRecentTasks", "applyOnCloseRecent is false, ignoring close for $pkg")
             return
         }
         if (pkg == BuildConfig.APPLICATION_ID) return
-
-        val now = System.currentTimeMillis()
-        val last = lastFrozenTime[pkg] ?: 0L
-        if (now - last < 2000L) {
-            HLog.i("HRecentTasks", "Debounce ignoring close for $pkg")
-            return
-        }
-        lastFrozenTime[pkg] = now
 
         val appInfo = HailData.checkedList.find { it.packageName == pkg }
         if (appInfo == null) {
@@ -215,7 +377,45 @@ object HRecentTasks {
             return
         }
 
-        scope.launch {
+        // Cancel previous pending close job for this package if any
+        pendingCloseJobs[pkg]?.cancel()
+        HLog.i("HRecentTasks", "Scheduling close check for $pkg in ${CLOSE_DELAY_MS}ms")
+
+        val job = scope.launch {
+            delay(CLOSE_DELAY_MS)
+            pendingCloseJobs.remove(pkg)
+
+            if (!HailData.applyOnCloseRecent) {
+                HLog.i("HRecentTasks", "applyOnCloseRecent is false after delay, ignoring close for $pkg")
+                return@launch
+            }
+            if (AppManager.isAppFrozen(pkg)) {
+                HLog.i("HRecentTasks", "$pkg is already frozen after delay, ignoring")
+                return@launch
+            }
+            if (isAppOpened(pkg)) {
+                HLog.i("HRecentTasks", "$pkg is still opened after delay, skipping applying working mode")
+                return@launch
+            }
+
+            val currentAppInfo = HailData.checkedList.find { it.packageName == pkg }
+            if (currentAppInfo == null) {
+                HLog.i("HRecentTasks", "$pkg is no longer in checkedList, ignoring")
+                return@launch
+            }
+            if (currentAppInfo.whitelisted) {
+                HLog.i("HRecentTasks", "$pkg is whitelisted, ignoring")
+                return@launch
+            }
+
+            val now = System.currentTimeMillis()
+            val last = lastFrozenTime[pkg] ?: 0L
+            if (now - last < 2000L) {
+                HLog.i("HRecentTasks", "Debounce ignoring freeze for $pkg")
+                return@launch
+            }
+            lastFrozenTime[pkg] = now
+
             HLog.i("HRecentTasks", "Applying working mode to app closed from recent apps: $pkg")
             val success = AppManager.setAppFrozen(pkg, true)
             HLog.i("HRecentTasks", "Applied working mode to $pkg result: $success")
@@ -223,6 +423,7 @@ object HRecentTasks {
                 app.setAutoFreezeService()
             }
         }
+        pendingCloseJobs[pkg] = job
     }
 
     @Synchronized
@@ -265,7 +466,7 @@ object HRecentTasks {
             isRegistered = true
             HLog.i("HRecentTasks", "Successfully registered TaskStackListener for recent apps close detection")
 
-            syncExistingTasks(atm)
+            syncExistingTasks()
         }.onFailure {
             HLog.e(it)
         }
@@ -278,6 +479,8 @@ object HRecentTasks {
 
     private fun unregisterInternal(callRemote: Boolean) {
         if (!isRegistered) return
+        pendingCloseJobs.values.forEach { it.cancel() }
+        pendingCloseJobs.clear()
         if (callRemote && listenerProxy != null && atmService != null && Shizuku.pingBinder()) {
             runCatching {
                 val itaskStackListenerClass = Class.forName("android.app.ITaskStackListener")
@@ -293,32 +496,16 @@ object HRecentTasks {
         HLog.i("HRecentTasks", "Unregistered TaskStackListener")
     }
 
-    private fun syncExistingTasks(atm: Any) {
+    private fun syncExistingTasks() {
         scope.launch {
-            runCatching {
-                val method = atm.javaClass.methods.find { it.name == "getTasks" }
-                if (method != null) {
-                    val args: Array<Any?>? = when (method.parameterTypes.size) {
-                        1 -> arrayOf(100)
-                        2 -> arrayOf(100, false)
-                        3 -> arrayOf(100, false, false)
-                        4 -> arrayOf(100, false, false, -1)
-                        else -> null
-                    }
-                    if (args != null) {
-                        val tasks = method.invoke(atm, *args) as? List<*>
-                        tasks?.forEach { task ->
-                            if (task is ActivityManager.RunningTaskInfo) {
-                                val pkg = extractPackage(task)
-                                if (pkg != null) {
-                                    taskMap[task.taskId] = pkg
-                                }
-                            }
-                        }
-                        HLog.i("HRecentTasks", "Synced ${taskMap.size} existing tasks")
-                    }
+            val tasks = getRunningTasks()
+            tasks.forEach { task ->
+                val pkg = extractPackage(task)
+                if (pkg != null) {
+                    taskMap[task.taskId] = pkg
                 }
-            }.onFailure { HLog.e(it) }
+            }
+            HLog.i("HRecentTasks", "Synced ${taskMap.size} existing tasks")
         }
     }
 
